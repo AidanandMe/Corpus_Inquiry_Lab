@@ -91,9 +91,48 @@ You MUST structure your response into EXACTLY these four markdown headings:
 """
 
 
-def build_evidence_context(retrieval_result: CoordinatedRetrievalResult) -> str:
+def build_evidence_context(
+    retrieval_result: CoordinatedRetrievalResult,
+    unreadable_docs: list[str] | None = None,
+    ocr_docs: list[str] | None = None,
+) -> str:
     """Format lexical and semantic retrieval results into transparent prompt context."""
     sections: list[str] = []
+
+    # 0. Incomplete Corpus Coverage Notice (if any uploaded documents had 0 extractable text)
+    if unreadable_docs:
+        unreadable_lines = [
+            "--- UNREADABLE / UNSEARCHED DOCUMENTS IN CORPUS ---",
+            f"The following {len(unreadable_docs)} document(s) yielded 0 extractable text "
+            "(e.g., scanned images without OCR or Print-to-PDF vector outlines) and were NOT searched:",
+        ]
+        for fname in unreadable_docs:
+            unreadable_lines.append(f"- {fname}")
+        unreadable_lines.append(
+            "You MUST note this incomplete corpus coverage in Section 4 (Epistemic Limitations)."
+        )
+        sections.append("\n".join(unreadable_lines))
+
+    # 0b. OCR Provenance Notice (if any sources were extracted via local OCR)
+    detected_ocr = list(dict.fromkeys(
+        list(ocr_docs or [])
+        + [
+            r.chunk.doc_title
+            for r in retrieval_result.semantic_results
+            if r.chunk.metadata.get("extraction_method") == "ocr_local"
+        ]
+    ))
+    if detected_ocr:
+        ocr_lines = [
+            "--- OCR-DERIVED SOURCE PROVENANCE ---",
+            "Text from the following source(s) was extracted via local OCR (RapidOCR) because no digital text layer was present:",
+        ]
+        for fname in detected_ocr:
+            ocr_lines.append(f"- {fname}")
+        ocr_lines.append(
+            "Note in Section 4 that OCR-derived passages may contain recognition errors in proper names, diacritics, or dates."
+        )
+        sections.append("\n".join(ocr_lines))
 
     # 1. Deterministic Lexical Findings
     lex = retrieval_result.lexical_report
@@ -123,9 +162,18 @@ def build_evidence_context(retrieval_result: CoordinatedRetrievalResult) -> str:
     return "\n\n".join(sections)
 
 
-def construct_synthesis_prompt(query: str, retrieval_result: CoordinatedRetrievalResult) -> str:
+def construct_synthesis_prompt(
+    query: str,
+    retrieval_result: CoordinatedRetrievalResult,
+    unreadable_docs: list[str] | None = None,
+    ocr_docs: list[str] | None = None,
+) -> str:
     """Assemble the complete prompt for the LLM."""
-    evidence_context = build_evidence_context(retrieval_result)
+    evidence_context = build_evidence_context(
+        retrieval_result,
+        unreadable_docs=unreadable_docs,
+        ocr_docs=ocr_docs,
+    )
     return (
         f"{EPISTEMIC_SYSTEM_INSTRUCTION}\n\n"
         f"RESEARCH QUERY:\n\"{query}\"\n\n"
@@ -168,9 +216,88 @@ def parse_epistemic_sections(markdown_text: str) -> tuple[str, str, str, str]:
     return extracted[0], extracted[1], extracted[2], extracted[3]
 
 
+_SCHOLARLY_ABBREV_RE = re.compile(
+    r'(?:\b(?:c|ca|p|pp|cf|vs|ed|eds|vol|vols|no|nos|fig|figs|dr|prof|mr|mrs|ms|st|'
+    r'jan|feb|mar|apr|aug|sept|oct|nov|dec|e\.g|i\.e|et\s+al|b\.c|b\.c\.e|a\.d|c\.e|a\.c|d\.c))\.$',
+    re.IGNORECASE,
+)
+
+_INITIAL_RE = re.compile(r'(?:^|\s)[A-HJ-Z]\.$')
+
+_DATE_MARKER_RE = re.compile(
+    r'\b(?:\d{1,4}\s*(?:[–\-]|al|to)\s*\d{1,4}\s*(?:BCE|CE|BC|AD|a\.C\.?|d\.C\.?)|'
+    r'\d{1,4}\s*(?:BCE|CE|BC|AD|a\.C\.?|d\.C\.?)|'
+    r'(?:1[0-9]\d\d|20\d\d))\b',
+    re.IGNORECASE,
+)
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split text into sentences while normalizing PDF line wraps and preserving scholarly abbreviations.
+
+    Prevents truncating dates or citations on abbreviations like 'c. 1400–900 BCE', 'p. 12', or 'et al.'.
+    """
+    # Collapse single line wraps inside paragraphs into spaces while keeping paragraph breaks
+    normalized = re.sub(r'(?<!\n)\n(?!\n)', ' ', text.replace('\r\n', '\n'))
+    normalized = re.sub(r'[ \t]{2,}', ' ', normalized).strip()
+    if not normalized:
+        return []
+
+    sentences: list[str] = []
+    paragraphs = [p.strip() for p in re.split(r'\n{2,}', normalized) if p.strip()]
+    for para in paragraphs:
+        start = 0
+        for m in re.finditer(r'[.!?](?:\s+|$)', para):
+            end_pos = m.end()
+            # Check text ending right at the punctuation mark
+            punct_pos = m.start()
+            preceding = para[max(start, punct_pos - 12): punct_pos + 1]
+            if para[punct_pos] == '.' and (
+                _SCHOLARLY_ABBREV_RE.search(preceding) or _INITIAL_RE.search(preceding)
+            ):
+                continue
+            seg = para[start:end_pos].strip()
+            if seg:
+                sentences.append(seg)
+            start = end_pos
+        remainder = para[start:].strip()
+        if remainder:
+            sentences.append(remainder)
+    return sentences
+
+
+def select_relevant_sentences(text: str, query_terms: list[str], max_sentences: int = 2) -> str:
+    """Pick the most query-relevant sentences from a chunk while preserving their reading order."""
+    sentences = split_sentences(text)
+    if not sentences:
+        return text[:200].strip()
+    if len(sentences) <= max_sentences:
+        return " ".join(sentences)
+
+    lower_terms = [t.lower() for t in query_terms if len(t) >= 3]
+    if not lower_terms:
+        return " ".join(sentences[:max_sentences])
+
+    scored: list[tuple[int, int, str]] = []
+    for idx, sent in enumerate(sentences):
+        low_sent = sent.lower()
+        hits = sum(1 for term in lower_terms if term in low_sent)
+        scored.append((hits, idx, sent))
+
+    if max(s[0] for s in scored) == 0:
+        return " ".join(sentences[:max_sentences])
+
+    # Sort by highest term hits first, tie-breaking by earlier position, then restore reading order
+    top = sorted(scored, key=lambda item: (-item[0], item[1]))[:max_sentences]
+    top_in_order = sorted(top, key=lambda item: item[1])
+    return " ".join(item[2] for item in top_in_order)
+
+
 def generate_built_in_grounded_synthesis(
     query: str,
     retrieval_result: CoordinatedRetrievalResult,
+    unreadable_docs: list[str] | None = None,
+    ocr_docs: list[str] | None = None,
 ) -> str:
     """Generate a deterministic, evidence-grounded synthesis without requiring an external API key.
 
@@ -178,6 +305,7 @@ def generate_built_in_grounded_synthesis(
     """
     cards = retrieval_result.semantic_results
     lex = retrieval_result.lexical_report
+    query_terms = lex.searched_terms
 
     # Section 1: Directly Attributed Claims
     claims: list[str] = []
@@ -187,9 +315,7 @@ def generate_built_in_grounded_synthesis(
         for res in cards[:3]:
             doc_name = res.chunk.doc_title
             page = res.chunk.page_number
-            # Take the first 1-2 sentences of the excerpt
-            sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', res.chunk.text) if s.strip()]
-            snippet = " ".join(sentences[:2]) if sentences else res.chunk.text[:150]
+            snippet = select_relevant_sentences(res.chunk.text, query_terms, max_sentences=2)
             claims.append(f"- In **{doc_name}** (p. {page}): \"{snippet}\" [Card {res.rank}]")
 
     sec1_text = "\n".join(claims)
@@ -216,18 +342,18 @@ def generate_built_in_grounded_synthesis(
 
     # Section 3: Divergent Perspectives
     divergences: list[str] = []
-    # Check for obvious chronological or textual tensions
-    years_found = {}
+    # Check for chronological tensions across DISTINCT source documents (supports BCE/CE and modern years)
+    dates_by_doc: dict[str, tuple[int, list[str]]] = {}
     for res in cards:
-        years = re.findall(r'\b(1[89]\d\d|20\d\d)\b', res.chunk.text)
-        if years:
-            years_found[res.rank] = (res.chunk.doc_title, years)
+        markers = list(dict.fromkeys(m.strip() for m in _DATE_MARKER_RE.findall(res.chunk.text)))
+        if markers and res.chunk.doc_title not in dates_by_doc:
+            dates_by_doc[res.chunk.doc_title] = (res.rank, markers)
 
-    if len(years_found) >= 2:
-        items = list(years_found.items())
-        rank_a, (doc_a, yrs_a) = items[0]
-        rank_b, (doc_b, yrs_b) = items[1]
-        if set(yrs_a) != set(yrs_b):
+    if len(dates_by_doc) >= 2:
+        items = list(dates_by_doc.items())
+        doc_a, (rank_a, yrs_a) = items[0]
+        doc_b, (rank_b, yrs_b) = items[1]
+        if set(y.lower() for y in yrs_a) != set(y.lower() for y in yrs_b):
             divergences.append(
                 f"- **Chronological / Source Divergence**: [Card {rank_a}] ({doc_a}) references dates ({', '.join(yrs_a)}), "
                 f"whereas [Card {rank_b}] ({doc_b}) references ({', '.join(yrs_b)}). "
@@ -240,6 +366,29 @@ def generate_built_in_grounded_synthesis(
 
     # Section 4: Epistemic Limitations & Unevidenced Aspects
     limits: list[str] = []
+    if unreadable_docs:
+        names_str = ", ".join(f"'{name}'" for name in unreadable_docs)
+        limits.append(
+            f"- **Unreadable / Unsearched Sources ({len(unreadable_docs)} document(s))**: "
+            f"{names_str} yielded 0 extractable text chunks (e.g., scanned images without OCR or "
+            "Print-to-PDF vector outlines) and were NOT searched. Any evidence, chronology, or "
+            "contradiction inside those files is invisible to this inquiry."
+        )
+    detected_ocr = list(dict.fromkeys(
+        list(ocr_docs or [])
+        + [
+            r.chunk.doc_title
+            for r in cards
+            if r.chunk.metadata.get("extraction_method") == "ocr_local"
+        ]
+    ))
+    if detected_ocr:
+        ocr_names = ", ".join(f"'{name}'" for name in detected_ocr)
+        limits.append(
+            f"- **OCR-Derived Text Provenance**: Text from {ocr_names} was extracted via local OCR "
+            "(RapidOCR) because no selectable PDF text layer was present. Exact spellings of proper "
+            "names, diacritics, and dates should be verified against the original pages."
+        )
     absent_terms = [t for t, r in lex.term_results.items() if not r.present_in_corpus]
     if absent_terms:
         for t in absent_terms:
@@ -272,6 +421,8 @@ def synthesize_epistemic_response(
     api_key: str | None = None,
     client: Any = None,
     model_name: str = DEFAULT_MODEL_NAME,
+    unreadable_docs: list[str] | None = None,
+    ocr_docs: list[str] | None = None,
 ) -> EpistemicSynthesis:
     """Generate an epistemic synthesis from coordinated retrieval results.
 
@@ -280,7 +431,12 @@ def synthesize_epistemic_response(
     grounded synthesis engine, guaranteeing a seamless, crash-free experience.
     """
     key = api_key or os.environ.get("GEMINI_API_KEY")
-    prompt = construct_synthesis_prompt(query, retrieval_result)
+    prompt = construct_synthesis_prompt(
+        query,
+        retrieval_result,
+        unreadable_docs=unreadable_docs,
+        ocr_docs=ocr_docs,
+    )
     available_card_count = len(retrieval_result.semantic_results)
     used_model = model_name
 
@@ -299,7 +455,12 @@ def synthesize_epistemic_response(
         raw_response = response.text or ""
     else:
         # Built-in local grounded evaluator (100% turnkey offline)
-        raw_response = generate_built_in_grounded_synthesis(query, retrieval_result)
+        raw_response = generate_built_in_grounded_synthesis(
+            query,
+            retrieval_result,
+            unreadable_docs=unreadable_docs,
+            ocr_docs=ocr_docs,
+        )
         used_model = "Built-in Grounded Evaluator (Offline)"
 
     # Audit citations

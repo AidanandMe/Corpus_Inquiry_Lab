@@ -235,3 +235,66 @@ def test_stem_collision_disambiguation(tmp_path: Path):
     doc_ids = {c.doc_id for c in chunks}
     assert len(chunk_ids) == 2
     assert len(doc_ids) == 2
+
+
+def test_chunk_overlap_snaps_to_word_boundaries(tmp_path: Path):
+    """Ensure overlapping chunks never begin mid-word (e.g. 'al interpretation')."""
+    text = (
+        "Archaeological stratigraphy at San Lorenzo provides contextual dating evidence. "
+        "Overall interpretation is therefore twofold and rests on ceramic associations, "
+        "radiocarbon assays, and monumental spatial arrangements across the plateau."
+    )
+    txt_file = tmp_path / "chronology.txt"
+    txt_file.write_text(text, encoding="utf-8")
+
+    chunks, _, _ = ingest_document(txt_file, chunk_size=100, chunk_overlap=25)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        # Must match exact offset
+        assert text[chunk.char_start:chunk.char_end] == chunk.text
+        # If chunk does not start at index 0, the preceding character must be whitespace
+        if chunk.char_start > 0:
+            assert text[chunk.char_start - 1].isspace()
+
+
+def test_manifest_readable_and_unreadable_tracking(tmp_path: Path):
+    """Ensure CorpusManifest distinguishes readable vs. unreadable (0-chunk) documents."""
+    corpus_dir = tmp_path / "mixed_corpus"
+    corpus_dir.mkdir()
+    (corpus_dir / "readable.txt").write_text("San Lorenzo heads date to c. 1400-900 BCE.", encoding="utf-8")
+    (corpus_dir / "scanned_empty.pdf").write_bytes(create_minimal_pdf(["", ""]))
+
+    chunks, manifest = ingest_corpus_directory(corpus_dir)
+    assert len(chunks) == 1
+    assert len(manifest.readable_documents) == 1
+    assert len(manifest.unreadable_documents) == 1
+    assert manifest.unreadable_documents[0]["file_name"] == "scanned_empty.pdf"
+    manifest_dict = manifest.to_dict()
+    assert manifest_dict["readable_doc_count"] == 1
+    assert manifest_dict["unreadable_doc_count"] == 1
+    assert "scanned_empty.pdf" in manifest_dict["unreadable_files"]
+
+
+def test_pdf_ocr_fallback_provenance(tmp_path: Path, monkeypatch):
+    """Ensure OCR-recovered pages are tagged 'ocr_local' and emit an OCR Notice."""
+    corpus_dir = tmp_path / "ocr_corpus"
+    corpus_dir.mkdir()
+    pdf_file = corpus_dir / "vector_print.pdf"
+    pdf_file.write_bytes(create_minimal_pdf(["", ""]))
+
+    # Simulate local OCR returning text for page 1 and page 2
+    monkeypatch.setattr("src.ingest.is_ocr_available", lambda: True)
+    monkeypatch.setattr(
+        "src.ingest.ocr_pdf_pages",
+        lambda path, pages, progress_callback=None: {
+            1: "Le teste colossali sono sculture monolitiche del periodo Preclassico (1500-400 a.C.).",
+            2: "San Lorenzo e La Venta presentano monumenti in basalto.",
+        },
+    )
+
+    chunks, manifest = ingest_corpus_directory(corpus_dir)
+    assert len(chunks) == 2
+    assert all(c.metadata.get("extraction_method") == "ocr_local" for c in chunks)
+    assert len(manifest.ocr_documents) == 1
+    assert manifest.ocr_documents[0]["ocr_pages"] == 2
+    assert any(w.startswith("OCR Notice:") for w in manifest.warnings)

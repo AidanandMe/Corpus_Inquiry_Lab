@@ -88,11 +88,20 @@ def build_inquiry_report_markdown(
         if manifest
         else f"`{retrieval_result.corpus_id}`"
     )
-    doc_info = (
-        f"{len(manifest.documents)} document(s), {manifest.total_chunks} chunk(s)"
-        if manifest
-        else f"{len(retrieval_result.semantic_results)} retrieved card(s)"
-    )
+    if manifest:
+        readable_cnt = len(manifest.readable_documents)
+        unreadable_docs = manifest.unreadable_documents
+        if unreadable_docs:
+            doc_info = (
+                f"{len(manifest.documents)} document(s) provided — "
+                f"{readable_cnt} readable ({manifest.total_chunks} chunk(s)), "
+                f"{len(unreadable_docs)} unreadable (0 text extracted)"
+            )
+        else:
+            doc_info = f"{len(manifest.documents)} document(s), {manifest.total_chunks} chunk(s)"
+    else:
+        unreadable_docs = []
+        doc_info = f"{len(retrieval_result.semantic_results)} retrieved card(s)"
 
     audit = synthesis_result.citation_audit
     if audit.all_citations_valid:
@@ -126,13 +135,26 @@ def build_inquiry_report_markdown(
         "",
         "## 2. WHAT THE CORPUS CANNOT ESTABLISH",
         "",
+    ]
+
+    if unreadable_docs:
+        lines.append("### Unreadable / Unsearched Documents")
+        lines.append(
+            f"_{len(unreadable_docs)} of {len(manifest.documents)} document(s) yielded 0 extractable text "
+            "and were NOT searched (e.g., scanned images without OCR or Print-to-PDF vector outlines):_"
+        )
+        for ud in unreadable_docs:
+            lines.append(f"- **{ud['file_name']}** ({ud['pages']} page(s), 0 text extracted)")
+        lines.append("")
+
+    lines.extend([
         "### Source Tensions / Competing Accounts",
         synthesis_result.divergent_perspectives or "_No conflicting evidence was observed among the retrieved cards._",
         "",
         "### Evidentiary Boundaries & Unevidenced Aspects",
         synthesis_result.epistemic_limits or "_No additional epistemic limitations noted._",
         "",
-    ]
+    ])
 
     lex = retrieval_result.lexical_report
     misses = [t for t, r in lex.term_results.items() if not r.present_in_corpus]
@@ -158,8 +180,9 @@ def build_inquiry_report_markdown(
     else:
         for res in retrieval_result.semantic_results:
             c = res.chunk
+            ocr_tag = " `[OCR-derived]`" if c.metadata.get("extraction_method") == "ocr_local" else ""
             lines.extend([
-                f"#### [Card {res.rank}] {c.doc_title} (Page {c.page_number})",
+                f"#### [Card {res.rank}] {c.doc_title} (Page {c.page_number}){ocr_tag}",
                 f"- **Chunk ID:** `{c.chunk_id}` | **Page Offset:** chars {c.char_start}–{c.char_end}",
                 f"- **Cosine Proximity Metric:** `{res.similarity_score:.4f}` _(mathematical vector proximity, not confidence)_",
                 "",
@@ -619,7 +642,16 @@ with st.container(border=True):
     if uploaded_files:
         current_hash = "-".join(sorted(f.name + str(f.size) for f in uploaded_files))
         if st.session_state.last_uploaded_hash != current_hash:
-            with st.spinner("Indexing uploaded documents..."):
+            progress_placeholder = st.empty()
+            progress_bar_ref: list[Any] = [None]
+
+            def _ocr_progress(message: str, fraction: float) -> None:
+                if progress_bar_ref[0] is None:
+                    progress_bar_ref[0] = progress_placeholder.progress(0.0, text=message)
+                else:
+                    progress_bar_ref[0].progress(min(1.0, max(0.0, fraction)), text=message)
+
+            with st.spinner("Processing uploaded documents (running local OCR if a PDF lacks selectable text)..."):
                 purge_session_uploads()
                 for up in uploaded_files:
                     target = SESSION_UPLOADS_DIR / up.name
@@ -630,6 +662,7 @@ with st.container(border=True):
                     SESSION_UPLOADS_DIR,
                     corpus_id=session_id,
                     corpus_name="Participant Uploaded Documents",
+                    progress_callback=_ocr_progress,
                 )
                 store = CorpusVectorStore(session_id)
                 store.index_chunks(chunks)
@@ -640,6 +673,8 @@ with st.container(border=True):
                 st.session_state.last_uploaded_hash = current_hash
                 st.session_state.retrieval_result = None
                 st.session_state.synthesis_result = None
+
+            progress_placeholder.empty()
     else:
         # Load prepared corpus if no custom files are uploaded
         if st.session_state.active_corpus_id != selected_prepared_id or not st.session_state.active_chunks:
@@ -658,22 +693,37 @@ with st.container(border=True):
     with c_col3:
         manifest = st.session_state.active_manifest
         doc_count = len(manifest.documents) if manifest else 0
+        readable_count = len(manifest.readable_documents) if manifest else 0
+        unreadable_count = len(manifest.unreadable_documents) if manifest else 0
         chunk_count = manifest.total_chunks if manifest else 0
         st.markdown("<div style='height: 24px;'></div>", unsafe_allow_html=True)
+        if doc_count > 0 and readable_count == 0:
+            dot_color, text_color = "#ef4444", "#f87171"
+            status_label = f"No readable text: 0 of {doc_count} doc(s)"
+        elif unreadable_count > 0:
+            dot_color, text_color = "#f59e0b", "#fbbf24"
+            status_label = f"Partial corpus: {readable_count} of {doc_count} readable ({unreadable_count} unread), {chunk_count} chunk(s)"
+        else:
+            dot_color, text_color = "#10b981", "#34d399"
+            status_label = f"Corpus ready: {doc_count} doc(s), {chunk_count} chunk(s)"
+
         st.markdown(
             f"""
-            <div class="status-ready">
-                <div class="status-dot"></div>
-                <span>Corpus ready: {doc_count} doc(s), {chunk_count} chunk(s)</span>
+            <div class="status-ready" style="color: {text_color};">
+                <div class="status-dot" style="background-color: {dot_color}; box-shadow: 0 0 10px {dot_color}; flex-shrink: 0;"></div>
+                <span>{html.escape(status_label)}</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    # Surface any defensive ingestion warnings (e.g., scanned PDFs lacking an OCR layer)
+    # Surface any defensive ingestion warnings or OCR provenance notices
     if st.session_state.active_manifest and st.session_state.active_manifest.warnings:
         for warn_msg in st.session_state.active_manifest.warnings:
-            st.warning(warn_msg, icon="⚠️")
+            if warn_msg.startswith("OCR Notice:"):
+                st.info(warn_msg, icon="ℹ️")
+            else:
+                st.warning(warn_msg, icon="⚠️")
 
 
 # ---------------------------------------------------------------------------
@@ -724,9 +774,21 @@ with st.container():
                 st.session_state.retrieval_result = ret_result
 
             with st.spinner("Synthesizing answer and evidence boundaries..."):
+                unreadable_names = (
+                    [d["file_name"] for d in st.session_state.active_manifest.unreadable_documents]
+                    if st.session_state.active_manifest
+                    else []
+                )
+                ocr_names = (
+                    [d["file_name"] for d in st.session_state.active_manifest.ocr_documents]
+                    if st.session_state.active_manifest
+                    else []
+                )
                 synth_result = synthesize_epistemic_response(
                     query=query_text,
                     retrieval_result=ret_result,
+                    unreadable_docs=unreadable_names or None,
+                    ocr_docs=ocr_names or None,
                 )
                 st.session_state.synthesis_result = synth_result
 
@@ -865,9 +927,16 @@ with col_evid:
         for res in ret_res.semantic_results:
             c = res.chunk
             safe_quote = html.escape(c.text).replace("\n", "<br>")
+            ocr_badge = (
+                ' <span style="background-color: rgba(245, 158, 11, 0.18); color: #fbbf24; '
+                'border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 4px; '
+                'padding: 0.05rem 0.35rem; font-size: 0.7rem; font-weight: 600;">OCR-derived</span>'
+                if c.metadata.get("extraction_method") == "ocr_local"
+                else ""
+            )
             evid_parts.append(
                 '<div class="evidence-block">'
-                f'<div class="evidence-meta">[Card {res.rank}] {html.escape(c.doc_title)} &bull; Page {c.page_number}</div>'
+                f'<div class="evidence-meta">[Card {res.rank}] {html.escape(c.doc_title)} &bull; Page {c.page_number}{ocr_badge}</div>'
                 f'<div class="evidence-quote">"{safe_quote}"</div>'
                 f'<div style="font-size: 0.75rem; color: #64748b; margin-top: 0.4rem;">Offset: chars {c.char_start}&ndash;{c.char_end} &bull; Cosine Proximity: {res.similarity_score:.4f}</div>'
                 "</div>"
@@ -923,12 +992,47 @@ with col_limits:
     limits_parts: list[str] = []
 
     if not synth_res or not ret_res:
+        active_unreadable = (
+            st.session_state.active_manifest.unreadable_documents
+            if st.session_state.active_manifest
+            else []
+        )
+        if active_unreadable:
+            unreadable_items = "".join(
+                f"<li><b>{html.escape(d['file_name'])}</b> ({d['pages']} p., 0 text extracted)</li>"
+                for d in active_unreadable
+            )
+            limits_parts.append(
+                '<div style="background-color: rgba(245, 158, 11, 0.1); border-left: 3px solid #f59e0b; padding: 0.7rem 0.9rem; border-radius: 6px; margin-bottom: 1rem;">'
+                f'<b style="color: #fbbf24; font-size: 0.88rem;">&#9888;&#65039; Unreadable / Unsearched Sources ({len(active_unreadable)}):</b>'
+                f'<ul style="color: #fde68a; font-size: 0.82rem; margin: 0.35rem 0 0 0; padding-left: 1.2rem;">{unreadable_items}</ul>'
+                "</div>"
+            )
         limits_parts.append(
             '<div style="color: #64748b; font-size: 0.9rem; line-height: 1.6;">'
             "Epistemic boundaries, conflicting source accounts, and absent information will appear here to expose the limits of the available evidence."
             "</div>"
         )
     else:
+        # Unreadable / Unsearched Documents Banner (always shown prominently when present)
+        active_unreadable = (
+            st.session_state.active_manifest.unreadable_documents
+            if st.session_state.active_manifest
+            else []
+        )
+        if active_unreadable:
+            unreadable_items = "".join(
+                f"<li><b>{html.escape(d['file_name'])}</b> ({d['pages']} p., 0 text extracted)</li>"
+                for d in active_unreadable
+            )
+            limits_parts.append(
+                '<div style="background-color: rgba(245, 158, 11, 0.1); border-left: 3px solid #f59e0b; padding: 0.7rem 0.9rem; border-radius: 6px; margin-bottom: 1rem;">'
+                f'<b style="color: #fbbf24; font-size: 0.88rem;">&#9888;&#65039; Unreadable / Unsearched Sources ({len(active_unreadable)}):</b>'
+                f'<ul style="color: #fde68a; font-size: 0.82rem; margin: 0.35rem 0 0 0; padding-left: 1.2rem;">{unreadable_items}</ul>'
+                '<div style="color: #94a3b8; font-size: 0.75rem; margin-top: 0.35rem;">These files had no selectable text layer and were excluded from all searches.</div>'
+                "</div>"
+            )
+
         # Divergent Perspectives / Conflicts
         if (
             synth_res.divergent_perspectives

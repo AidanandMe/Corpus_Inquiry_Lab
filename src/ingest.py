@@ -7,7 +7,7 @@ import re
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pypdf import PdfReader
 
@@ -19,6 +19,7 @@ from src.config import (
     SESSION_UPLOADS_DIR,
     SUPPORTED_EXTENSIONS,
 )
+from src.ocr import is_ocr_available, ocr_pdf_pages
 
 
 @dataclass
@@ -48,8 +49,29 @@ class CorpusManifest:
     total_chunks: int = 0
     warnings: list[str] = field(default_factory=list)
 
+    @property
+    def readable_documents(self) -> list[dict[str, Any]]:
+        """Documents that yielded at least one text chunk."""
+        return [d for d in self.documents if d.get("chunks", 0) > 0]
+
+    @property
+    def unreadable_documents(self) -> list[dict[str, Any]]:
+        """Documents that yielded zero extractable text chunks."""
+        return [d for d in self.documents if d.get("chunks", 0) == 0]
+
+    @property
+    def ocr_documents(self) -> list[dict[str, Any]]:
+        """Documents where one or more pages were extracted via local OCR."""
+        return [d for d in self.documents if d.get("ocr_pages", 0) > 0]
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["readable_doc_count"] = len(self.readable_documents)
+        data["unreadable_doc_count"] = len(self.unreadable_documents)
+        data["unreadable_files"] = [d["file_name"] for d in self.unreadable_documents]
+        data["ocr_doc_count"] = len(self.ocr_documents)
+        data["ocr_files"] = [d["file_name"] for d in self.ocr_documents]
+        return data
 
 
 def sanitize_id(name: str) -> str:
@@ -71,37 +93,105 @@ def extract_text_from_plain(file_path: Path) -> list[tuple[int, str]]:
     return [(1, content)]
 
 
-def extract_text_from_pdf(file_path: Path) -> tuple[list[tuple[int, str]], list[str]]:
-    """Extract text page-by-page from a PDF file.
+def extract_text_from_pdf_with_provenance(
+    file_path: Path,
+    enable_ocr: bool = True,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> tuple[list[tuple[int, str]], list[str], set[int]]:
+    """Extract text page-by-page from a PDF file with optional local OCR fallback.
 
     Returns:
-        tuple of (pages, warnings) where pages is [(page_number, text), ...] (1-indexed).
+        tuple of (pages, warnings, ocr_pages) where:
+          - pages is [(page_number, text), ...] (1-indexed),
+          - warnings contains defensive or OCR provenance notices,
+          - ocr_pages is the set of 1-indexed page numbers extracted via local OCR.
     """
     pages: list[tuple[int, str]] = []
     warnings: list[str] = []
+    ocr_pages: set[int] = set()
 
     try:
         reader = PdfReader(str(file_path))
         num_pages = len(reader.pages)
-        total_extracted_chars = 0
+        low_text_page_nums: list[int] = []
 
         for idx, page in enumerate(reader.pages):
             page_num = idx + 1
             extracted = page.extract_text() or ""
             pages.append((page_num, extracted))
-            total_extracted_chars += len(extracted.strip())
+            if len(extracted.strip()) < MIN_CHARS_PER_PAGE_WARNING:
+                low_text_page_nums.append(page_num)
 
-        # Defensive check for scanned PDFs or empty text layers
-        if num_pages > 0 and total_extracted_chars < (MIN_CHARS_PER_PAGE_WARNING * num_pages):
+        # Automatic local OCR fallback for pages lacking a digital text layer
+        if enable_ocr and low_text_page_nums and is_ocr_available():
+            try:
+                ocr_results = ocr_pdf_pages(
+                    file_path,
+                    low_text_page_nums,
+                    progress_callback=progress_callback,
+                )
+                updated_pages: list[tuple[int, str]] = []
+                for page_num, orig_text in pages:
+                    ocr_text = ocr_results.get(page_num, "")
+                    if len(ocr_text.strip()) > len(orig_text.strip()):
+                        updated_pages.append((page_num, ocr_text))
+                        ocr_pages.add(page_num)
+                    else:
+                        updated_pages.append((page_num, orig_text))
+                pages = updated_pages
+            except Exception as ocr_exc:
+                warnings.append(
+                    f"OCR Fallback Error on '{file_path.name}': {ocr_exc}"
+                )
+
+        total_extracted_chars = sum(len(text.strip()) for _, text in pages)
+
+        if ocr_pages:
             warnings.append(
-                f"Defensive Notice: '{file_path.name}' yielded very low text density "
-                f"({total_extracted_chars} characters across {num_pages} pages). "
-                "This document may be a scanned image without an OCR text layer."
+                f"OCR Notice: '{file_path.name}' lacked a selectable text layer on "
+                f"{len(ocr_pages)} of {num_pages} page(s); text was extracted via local OCR (RapidOCR). "
+                "OCR-derived text may contain recognition errors in proper names, diacritics, or dates "
+                "and should be verified against the original PDF."
             )
+
+        # Defensive check for scanned PDFs or empty text layers that still yielded low/no text
+        if num_pages > 0 and total_extracted_chars < (MIN_CHARS_PER_PAGE_WARNING * num_pages):
+            if total_extracted_chars == 0:
+                warnings.append(
+                    f"Defensive Notice: '{file_path.name}' yielded very low text density "
+                    f"(0 characters across {num_pages} pages). "
+                    "This document may be a scanned image without an OCR text layer, or a "
+                    "'Print to PDF' file whose text was saved as vector outlines rather than selectable text "
+                    "(tip: use 'Save as PDF' or 'Export to PDF' when creating PDFs from Word or a browser)."
+                )
+            else:
+                warnings.append(
+                    f"Defensive Notice: '{file_path.name}' yielded very low text density "
+                    f"({total_extracted_chars} characters across {num_pages} pages). "
+                    "This document may be a scanned image without an OCR text layer."
+                )
 
     except Exception as exc:
         warnings.append(f"Error reading PDF '{file_path.name}': {exc}")
 
+    return pages, warnings, ocr_pages
+
+
+def extract_text_from_pdf(
+    file_path: Path,
+    enable_ocr: bool = True,
+    progress_callback: Callable[[str, float], None] | None = None,
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """Extract text page-by-page from a PDF file.
+
+    Returns:
+        tuple of (pages, warnings) where pages is [(page_number, text), ...] (1-indexed).
+    """
+    pages, warnings, _ = extract_text_from_pdf_with_provenance(
+        file_path,
+        enable_ocr=enable_ocr,
+        progress_callback=progress_callback,
+    )
     return pages, warnings
 
 
@@ -127,6 +217,10 @@ def chunk_page_text(
         return chunks
 
     if total_len <= chunk_size:
+        stripped = clean_text.strip()
+        if not stripped:
+            return chunks
+        leading_ws = len(clean_text) - len(clean_text.lstrip())
         chunk_id = f"{doc_id}_p{page_number}_c{chunk_counter_start}"
         chunks.append(
             DocumentChunk(
@@ -134,42 +228,54 @@ def chunk_page_text(
                 doc_id=doc_id,
                 doc_title=doc_title,
                 page_number=page_number,
-                char_start=0,
-                char_end=total_len,
-                text=clean_text.strip(),
+                char_start=leading_ws,
+                char_end=leading_ws + len(stripped),
+                text=stripped,
             )
         )
         return chunks
 
     start = 0
     chunk_idx = chunk_counter_start
+    abbrev_re = re.compile(
+        r'(?:\b(?:c|ca|p|pp|cf|vs|ed|eds|vol|vols|no|nos|fig|figs|dr|prof|mr|mrs|ms|st|'
+        r'jan|feb|mar|apr|aug|sept|oct|nov|dec|e\.g|i\.e|et\s+al|b\.c|b\.c\.e|a\.d|c\.e|a\.c|d\.c))\.$',
+        re.IGNORECASE,
+    )
+    initial_re = re.compile(r'(?:^|\s)[A-HJ-Z]\.$')
 
     while start < total_len:
         end = min(start + chunk_size, total_len)
 
         # If not at the end of the text, look for a natural break point (paragraph or sentence)
         if end < total_len:
+            search_floor = min(end, start + chunk_overlap)
             # Look for double newline first (paragraph break)
-            para_break = clean_text.rfind("\n\n", start + chunk_overlap, end)
+            para_break = clean_text.rfind("\n\n", search_floor, end)
             if para_break != -1:
                 end = para_break + 2
             else:
-                # Look for sentence end
+                # Look for sentence end that is not a scholarly abbreviation
                 sentence_break = -1
-                for punct in [". ", "? ", "! ", ".\n"]:
-                    pos = clean_text.rfind(punct, start + chunk_overlap, end)
-                    if pos > sentence_break:
-                        sentence_break = pos + len(punct)
+                for m in re.finditer(r'[.!?](?:\s+|$)', clean_text[search_floor:end]):
+                    abs_end = search_floor + m.end()
+                    preceding = clean_text[max(start, search_floor + m.start() - 12): search_floor + m.start() + 1]
+                    if not abbrev_re.search(preceding) and not initial_re.search(preceding):
+                        sentence_break = abs_end
                 if sentence_break != -1:
                     end = sentence_break
                 else:
                     # Fallback to single newline or space
-                    space_break = clean_text.rfind(" ", start + chunk_overlap, end)
+                    space_break = clean_text.rfind(" ", search_floor, end)
                     if space_break != -1:
                         end = space_break + 1
 
-        chunk_text_slice = clean_text[start:end].strip()
+        raw_slice = clean_text[start:end]
+        chunk_text_slice = raw_slice.strip()
         if chunk_text_slice:
+            leading_ws = len(raw_slice) - len(raw_slice.lstrip())
+            actual_start = start + leading_ws
+            actual_end = actual_start + len(chunk_text_slice)
             chunk_id = f"{doc_id}_p{page_number}_c{chunk_idx}"
             chunks.append(
                 DocumentChunk(
@@ -177,8 +283,8 @@ def chunk_page_text(
                     doc_id=doc_id,
                     doc_title=doc_title,
                     page_number=page_number,
-                    char_start=start,
-                    char_end=end,
+                    char_start=actual_start,
+                    char_end=actual_end,
                     text=chunk_text_slice,
                 )
             )
@@ -187,8 +293,22 @@ def chunk_page_text(
         if end >= total_len:
             break
 
-        # Advance with overlap
-        start = max(start + 1, end - chunk_overlap)
+        # Advance with overlap, snapping forward to a clean word boundary so chunks never begin mid-word
+        raw_next = max(start + 1, end - chunk_overlap)
+        if raw_next > 0 and raw_next < total_len and not clean_text[raw_next - 1].isspace():
+            # Move forward past the remainder of the partial word
+            ws_match = re.search(r'\s+', clean_text[raw_next:end])
+            if ws_match:
+                snapped = raw_next + ws_match.end()
+                next_start = snapped if snapped < end else end
+            else:
+                next_start = end
+        else:
+            # Skip any leading whitespace at the overlap start
+            ws_match = re.match(r'\s+', clean_text[raw_next:end])
+            next_start = raw_next + ws_match.end() if ws_match and (raw_next + ws_match.end()) < end else raw_next
+
+        start = max(start + 1, next_start)
 
     return chunks
 
@@ -215,6 +335,8 @@ def ingest_document(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     doc_id: str | None = None,
+    enable_ocr: bool = True,
+    progress_callback: Callable[[str, float], None] | None = None,
 ) -> tuple[list[DocumentChunk], list[str], int]:
     """Ingest a single document, extracting text page-by-page and chunking it.
 
@@ -229,9 +351,14 @@ def ingest_document(
     resolved_doc_id = doc_id or sanitize_id(file_path.stem)
     all_chunks: list[DocumentChunk] = []
     warnings: list[str] = []
+    ocr_pages: set[int] = set()
 
     if suffix == ".pdf":
-        pages, pdf_warnings = extract_text_from_pdf(file_path)
+        pages, pdf_warnings, ocr_pages = extract_text_from_pdf_with_provenance(
+            file_path,
+            enable_ocr=enable_ocr,
+            progress_callback=progress_callback,
+        )
         warnings.extend(pdf_warnings)
     elif suffix == ".docx":
         pages = extract_text_from_docx(file_path)
@@ -244,6 +371,7 @@ def ingest_document(
 
     chunk_counter = 0
     for page_number, page_text in pages:
+        extraction_method = "ocr_local" if page_number in ocr_pages else "digital_text"
         page_chunks = chunk_page_text(
             text=page_text,
             page_number=page_number,
@@ -253,6 +381,8 @@ def ingest_document(
             chunk_overlap=chunk_overlap,
             chunk_counter_start=chunk_counter,
         )
+        for ch in page_chunks:
+            ch.metadata["extraction_method"] = extraction_method
         all_chunks.extend(page_chunks)
         chunk_counter += len(page_chunks)
 
@@ -265,6 +395,8 @@ def ingest_corpus_directory(
     corpus_name: str | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    enable_ocr: bool = True,
+    progress_callback: Callable[[str, float], None] | None = None,
 ) -> tuple[list[DocumentChunk], CorpusManifest]:
     """Ingest an entire directory of documents into an isolated corpus.
 
@@ -319,10 +451,26 @@ def ingest_corpus_directory(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             doc_id=resolved_doc_id,
+            enable_ocr=enable_ocr,
+            progress_callback=progress_callback,
         )
         all_chunks.extend(chunks)
         all_warnings.extend(doc_warnings)
         total_pages += pages_count
+
+        ocr_page_nums = {
+            c.page_number for c in chunks if c.metadata.get("extraction_method") == "ocr_local"
+        }
+        digital_page_nums = {
+            c.page_number for c in chunks if c.metadata.get("extraction_method") != "ocr_local"
+        }
+        if ocr_page_nums and digital_page_nums:
+            doc_extraction_method = "mixed"
+        elif ocr_page_nums:
+            doc_extraction_method = "ocr_local"
+        else:
+            doc_extraction_method = "digital_text"
+
         doc_summaries.append(
             {
                 "file_name": file_path.name,
@@ -330,6 +478,8 @@ def ingest_corpus_directory(
                 "pages": pages_count,
                 "chunks": len(chunks),
                 "char_count": sum(len(c.text) for c in chunks),
+                "ocr_pages": len(ocr_page_nums),
+                "extraction_method": doc_extraction_method,
             }
         )
 
@@ -397,6 +547,8 @@ def purge_session_uploads() -> None:
         return
 
     for item in SESSION_UPLOADS_DIR.iterdir():
+        if item.name == ".gitkeep":
+            continue
         try:
             if item.is_file() or item.is_symlink():
                 item.unlink(missing_ok=True)

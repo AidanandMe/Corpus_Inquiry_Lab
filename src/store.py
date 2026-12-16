@@ -117,6 +117,7 @@ class CorpusVectorStore:
                     "page_number": chunk.page_number,
                     "char_start": chunk.char_start,
                     "char_end": chunk.char_end,
+                    "extraction_method": str(chunk.metadata.get("extraction_method", "digital_text")),
                 }
             )
 
@@ -185,6 +186,7 @@ class CorpusVectorStore:
                 char_start=int(meta.get("char_start", 0)),
                 char_end=int(meta.get("char_end", 0)),
                 text=text,
+                metadata={"extraction_method": meta.get("extraction_method", "digital_text")},
             )
 
             semantic_results.append(

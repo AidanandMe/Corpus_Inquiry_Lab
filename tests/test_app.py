@@ -50,3 +50,33 @@ def test_build_inquiry_report_markdown():
     assert "## 3. EVIDENCE" in report_md
     assert "[Card 1]" in report_md
     assert "Emporion" in report_md
+
+
+def test_report_includes_unreadable_documents():
+    from src.app import build_inquiry_report_markdown
+    from src.ingest import CorpusManifest
+    from src.synthesize import synthesize_epistemic_response
+    from tests.test_synthesize import create_test_retrieval_result
+
+    ret = create_test_retrieval_result()
+    manifest = CorpusManifest(
+        corpus_id="session_custom_corpus",
+        corpus_name="Participant Uploaded Documents",
+        documents=[
+            {"file_name": "readable.pdf", "doc_id": "readable", "pages": 5, "chunks": 10, "char_count": 5000},
+            {"file_name": "scanned.pdf", "doc_id": "scanned", "pages": 12, "chunks": 0, "char_count": 0},
+        ],
+        total_pages=17,
+        total_chunks=10,
+    )
+    synth = synthesize_epistemic_response(
+        query=ret.query,
+        retrieval_result=ret,
+        api_key=None,
+        unreadable_docs=["scanned.pdf"],
+    )
+    report_md = build_inquiry_report_markdown(retrieval_result=ret, synthesis_result=synth, manifest=manifest)
+
+    assert "1 readable (10 chunk(s)), 1 unreadable (0 text extracted)" in report_md
+    assert "### Unreadable / Unsearched Documents" in report_md
+    assert "**scanned.pdf** (12 page(s), 0 text extracted)" in report_md

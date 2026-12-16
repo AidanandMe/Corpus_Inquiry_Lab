@@ -182,3 +182,78 @@ def test_missing_api_key_uses_built_in_synthesis():
     assert synthesis.citation_audit.all_citations_valid is True
     assert "[Card 1]" in synthesis.direct_claims
     assert "Emporion" in synthesis.epistemic_limits
+
+
+def test_sentence_splitting_preserves_scholarly_abbreviations():
+    from src.synthesize import split_sentences
+
+    excerpt = (
+        "The safest chronological framework is as follows. The San Lorenzo heads are the earliest\n"
+        "group, because they are tied to a centre dominant c. 1400–900 BCE, and buried by about 900 BCE. "
+        "James B. Porter argued that La Venta heads are usually placed around 850–700 BCE (cf. p. 12)."
+    )
+    sentences = split_sentences(excerpt)
+    assert len(sentences) == 3
+    assert "c. 1400–900 BCE" in sentences[1]
+    assert "James B. Porter" in sentences[2]
+    assert "cf. p. 12" in sentences[2]
+
+
+def test_select_relevant_sentences_prioritizes_query_terms():
+    from src.synthesize import select_relevant_sentences
+
+    excerpt = (
+        "The monument stands two metres tall in the central plaza. "
+        "It was carved from local volcanic basalt transported downriver. "
+        "Chronology rests on contextual radiocarbon dates of 1400–900 BCE."
+    )
+    selected = select_relevant_sentences(excerpt, query_terms=["chronology", "radiocarbon"], max_sentences=1)
+    assert "Chronology rests on contextual radiocarbon dates" in selected
+
+
+def test_bce_divergence_and_unreadable_docs_in_synthesis():
+    chunk1 = DocumentChunk(
+        chunk_id="doc1_p1_c0",
+        doc_id="doc1",
+        doc_title="study_a.pdf",
+        page_number=1,
+        char_start=0,
+        char_end=80,
+        text="San Lorenzo heads are tied to contexts dated c. 1400–900 BCE.",
+    )
+    chunk2 = DocumentChunk(
+        chunk_id="doc2_p2_c0",
+        doc_id="doc2",
+        doc_title="study_b.pdf",
+        page_number=2,
+        char_start=0,
+        char_end=80,
+        text="Revised assessments place the primary monuments closer to 1000–600 BCE.",
+    )
+    lex_report = LexicalScanReport(
+        searched_terms=["chronology", "San Lorenzo"],
+        term_results={},
+        any_present=True,
+        all_present=True,
+        methodological_notice="Notice",
+    )
+    ret = CoordinatedRetrievalResult(
+        query="chronology of San Lorenzo heads",
+        corpus_id="olmec_test",
+        lexical_report=lex_report,
+        semantic_results=[
+            SemanticResult(chunk=chunk1, similarity_score=0.85, distance=0.30, rank=1),
+            SemanticResult(chunk=chunk2, similarity_score=0.80, distance=0.40, rank=2),
+        ],
+        timestamp="2026-12-16T00:00:00Z",
+    )
+    synth = synthesize_epistemic_response(
+        query=ret.query,
+        retrieval_result=ret,
+        api_key=None,
+        unreadable_docs=["scanned_article.pdf", "print_to_pdf_report.pdf"],
+    )
+    assert "1400–900 BCE" in synth.divergent_perspectives
+    assert "1000–600 BCE" in synth.divergent_perspectives
+    assert "Unreadable / Unsearched Sources (2 document(s))" in synth.epistemic_limits
+    assert "scanned_article.pdf" in synth.epistemic_limits
