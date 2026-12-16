@@ -11,6 +11,7 @@ chromadb>=1.5.0
 
 # Phase 3: Epistemic Prompt Engine & Synthesis
 google-genai>=1.0.0
+python-dotenv>=1.0.0
 
 # Phase 4: Streamlit Inspection Interface
 streamlit>=1.35.0

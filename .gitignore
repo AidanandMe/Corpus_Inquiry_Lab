@@ -12,9 +12,14 @@ __pycache__/
 # Environment variables & secrets
 .env
 .env.*
+!.env.example
+
+# Generated local evaluation dossiers
+eval_reports/
 
 # Ephemeral session uploads and temporary vector indices
 corpora/session_uploads/*
 !corpora/session_uploads/.gitkeep
 storage/session_custom_corpus/
 storage/test_upload/
+storage/eval_*/

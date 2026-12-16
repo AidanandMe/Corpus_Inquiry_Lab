@@ -257,3 +257,40 @@ def test_bce_divergence_and_unreadable_docs_in_synthesis():
     assert "1000–600 BCE" in synth.divergent_perspectives
     assert "Unreadable / Unsearched Sources (2 document(s))" in synth.epistemic_limits
     assert "scanned_article.pdf" in synth.epistemic_limits
+
+
+def test_force_offline_overrides_env_api_key(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-test-key-should-not-be-called")
+    result = create_test_retrieval_result()
+    synth = synthesize_epistemic_response(
+        query=result.query,
+        retrieval_result=result,
+        force_offline=True,
+    )
+    assert synth.model_name == "Built-in Grounded Evaluator (Offline)"
+    assert synth.citation_audit.all_citations_valid is True
+
+
+def test_eval_dossier_builder():
+    from scripts.eval_synthesis import build_evaluation_dossier
+    from src.ingest import CorpusManifest
+
+    ret = create_test_retrieval_result()
+    off = synthesize_epistemic_response(query=ret.query, retrieval_result=ret, force_offline=True)
+    manifest = CorpusManifest(
+        corpus_id="archaeology_test",
+        corpus_name="Archaeology Test",
+        documents=[{"file_name": "excavation_alpha.pdf", "doc_id": "doc_a", "pages": 1, "chunks": 2, "char_count": 255}],
+        total_pages=1,
+        total_chunks=2,
+    )
+    md = build_evaluation_dossier(
+        manifest=manifest,
+        evaluations=[{"retrieval": ret, "offline": off, "live": None, "live_error": None, "live_seconds": None}],
+        model_name="gemini-2.5-flash",
+        live_enabled=False,
+    )
+    assert "# Corpus Inquiry Lab — Synthesis Evaluation Dossier" in md
+    assert "### A. Built-in Grounded Evaluator (Offline Baseline)" in md
+    assert "### B. Live Gemini Synthesis (`gemini-2.5-flash`)" in md
+    assert "Human Epistemic Rubric Checklist" in md

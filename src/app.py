@@ -784,12 +784,26 @@ with st.container():
                     if st.session_state.active_manifest
                     else []
                 )
-                synth_result = synthesize_epistemic_response(
-                    query=query_text,
-                    retrieval_result=ret_result,
-                    unreadable_docs=unreadable_names or None,
-                    ocr_docs=ocr_names or None,
-                )
+                try:
+                    synth_result = synthesize_epistemic_response(
+                        query=query_text,
+                        retrieval_result=ret_result,
+                        unreadable_docs=unreadable_names or None,
+                        ocr_docs=ocr_names or None,
+                    )
+                except Exception as exc:
+                    st.warning(
+                        f"Live Gemini synthesis encountered an error ({exc}). "
+                        "Automatically falling back to the Built-in Grounded Evaluator (Offline).",
+                        icon="⚠️",
+                    )
+                    synth_result = synthesize_epistemic_response(
+                        query=query_text,
+                        retrieval_result=ret_result,
+                        unreadable_docs=unreadable_names or None,
+                        ocr_docs=ocr_names or None,
+                        force_offline=True,
+                    )
                 st.session_state.synthesis_result = synth_result
 
 

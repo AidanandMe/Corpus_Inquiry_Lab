@@ -423,14 +423,15 @@ def synthesize_epistemic_response(
     model_name: str = DEFAULT_MODEL_NAME,
     unreadable_docs: list[str] | None = None,
     ocr_docs: list[str] | None = None,
+    force_offline: bool = False,
 ) -> EpistemicSynthesis:
     """Generate an epistemic synthesis from coordinated retrieval results.
 
-    If an API key or custom client is present, calls the generative LLM.
-    If no API key is present, falls back automatically to the built-in deterministic
-    grounded synthesis engine, guaranteeing a seamless, crash-free experience.
+    If an API key or custom client is present (and force_offline is False), calls the generative LLM.
+    Otherwise falls back automatically to the built-in deterministic grounded synthesis engine,
+    guaranteeing a seamless, crash-free experience.
     """
-    key = api_key or os.environ.get("GEMINI_API_KEY")
+    key = None if force_offline else (api_key or os.environ.get("GEMINI_API_KEY"))
     prompt = construct_synthesis_prompt(
         query,
         retrieval_result,
@@ -440,7 +441,7 @@ def synthesize_epistemic_response(
     available_card_count = len(retrieval_result.semantic_results)
     used_model = model_name
 
-    if client is not None:
+    if client is not None and not force_offline:
         # Injected client (e.g. for testing)
         raw_response = client.generate(prompt)
     elif key:
